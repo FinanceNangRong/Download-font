@@ -376,8 +376,9 @@
     <script>
         document.getElementById('year').textContent = new Date().getFullYear();
 
-        // Google Sheets CSV config
+        // Google Sheets config (htmlview preserves Smart Chip & HYPERLINK URLs that CSV strips)
         const SHEET_ID = '1vnPBmv5Ev2oi7Bupq1gN-cGFwhjQrn0QtEKy7WCOSR0';
+        const HTML_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/htmlview/sheet?gid=0`;
         const CSV_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/export?format=csv`;
 
         let formsData = [];
@@ -386,18 +387,132 @@
         let currentView = 'grid'; 
         let searchQuery = '';
 
+        function escapeHtml(text) {
+            return String(text ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function unwrapGoogleRedirect(rawHref) {
+            if (!rawHref) return '';
+            const trimmed = rawHref.trim();
+            try {
+                const parsed = new URL(trimmed);
+                if (parsed.hostname === 'www.google.com' && parsed.pathname === '/url') {
+                    const target = parsed.searchParams.get('q') || parsed.searchParams.get('url');
+                    if (target) return target.trim();
+                }
+            } catch (_) {
+                // Ignore malformed URLs
+            }
+            return trimmed;
+        }
+
+        function isHttpUrl(value) {
+            return /^https?:\/\//i.test(value || '');
+        }
+
+        function toDownloadUrl(viewUrl) {
+            if (!isHttpUrl(viewUrl)) return '#';
+
+            const driveFile = viewUrl.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i);
+            if (driveFile) {
+                return `https://drive.google.com/uc?export=download&id=${driveFile[1]}`;
+            }
+
+            const driveOpen = viewUrl.match(/drive\.google\.com\/open\?[^#]*id=([^&#]+)/i);
+            if (driveOpen) {
+                return `https://drive.google.com/uc?export=download&id=${driveOpen[1]}`;
+            }
+
+            const docsDoc = viewUrl.match(/docs\.google\.com\/document\/d\/([^/?#]+)/i);
+            if (docsDoc) {
+                return `https://docs.google.com/document/d/${docsDoc[1]}/export?format=docx`;
+            }
+
+            const docsSheet = viewUrl.match(/docs\.google\.com\/spreadsheets\/d\/([^/?#]+)/i);
+            if (docsSheet) {
+                return `https://docs.google.com/spreadsheets/d/${docsSheet[1]}/export?format=xlsx`;
+            }
+
+            const docsSlides = viewUrl.match(/docs\.google\.com\/presentation\/d\/([^/?#]+)/i);
+            if (docsSlides) {
+                return `https://docs.google.com/presentation/d/${docsSlides[1]}/export?format=pptx`;
+            }
+
+            return viewUrl;
+        }
+
+        function parseHtmlSheet(htmlText) {
+            const doc = new DOMParser().parseFromString(htmlText, 'text/html');
+            const rows = Array.from(doc.querySelectorAll('table.waffle tbody tr, table tr'));
+            const parsedRows = [];
+
+            for (const tr of rows) {
+                const cells = Array.from(tr.querySelectorAll('td'));
+                if (cells.length < 3) continue;
+                if (cells[0].classList.contains('freezebar-cell')) continue;
+
+                const catSpans = Array.from(cells[0].querySelectorAll('span'))
+                    .map(s => s.textContent.trim())
+                    .filter(Boolean);
+                const colA = catSpans.length > 0 ? catSpans.join(',') : cells[0].textContent.trim();
+                const colB = cells[1].textContent.trim();
+
+                const linkEl = cells[2].querySelector('a[href]');
+                const fileName = cells[2].textContent.trim();
+                let rawUrl = linkEl ? unwrapGoogleRedirect(linkEl.getAttribute('href')) : '';
+                if (!rawUrl && isHttpUrl(fileName)) {
+                    rawUrl = fileName;
+                }
+
+                if (!colA && !colB && !fileName) continue;
+                parsedRows.push({ colA, colB, fileName, viewUrl: isHttpUrl(rawUrl) ? rawUrl : '' });
+            }
+
+            return parsedRows;
+        }
+
         async function fetchGoogleSheetsData() {
             try {
-                const response = await fetch(CSV_URL);
-                if (!response.ok) throw new Error('ไม่สามารถเชื่อมต่อกับฐานข้อมูล Google Sheets ได้');
+                // Primary: fetch HTML view so Google Drive / Docs Smart Chip links are preserved
+                try {
+                    const htmlResponse = await fetch(HTML_URL);
+                    if (htmlResponse.ok) {
+                        const htmlText = await htmlResponse.text();
+                        const parsedRows = parseHtmlSheet(htmlText);
+                        if (parsedRows.length > 1) {
+                            processData(parsedRows);
+                            return;
+                        }
+                    }
+                } catch (htmlError) {
+                    console.warn('ไม่สามารถดึงข้อมูลแบบ HTML ได้ กำลังลองใช้ CSV แทน:', htmlError);
+                }
+
+                // Fallback: CSV export (works when Column C contains plain https:// URLs)
+                const csvResponse = await fetch(CSV_URL);
+                if (!csvResponse.ok) throw new Error('ไม่สามารถเชื่อมต่อกับฐานข้อมูล Google Sheets ได้');
                 
-                const csvText = await response.text();
+                const csvText = await csvResponse.text();
                 
                 Papa.parse(csvText, {
                     header: false,
                     skipEmptyLines: true,
                     complete: function(results) {
-                        processData(results.data);
+                        const rows = results.data.map(row => {
+                            const colC = row[2] ? row[2].trim() : '';
+                            return {
+                                colA: row[0] ? row[0].trim() : '',
+                                colB: row[1] ? row[1].trim() : '',
+                                fileName: colC,
+                                viewUrl: isHttpUrl(colC) ? colC : ''
+                            };
+                        });
+                        processData(rows);
                     },
                     error: function(err) {
                         showError('การประมวลผลข้อมูลล้มเหลว: ' + err.message);
@@ -415,9 +530,10 @@
             let tempCategories = new Set();
 
             formsData = dataRows.map((row, index) => {
-                const colA = row[0] ? row[0].trim() : ''; // Categories
-                const colB = row[1] ? row[1].trim() : ''; // Title/Name
-                const colC = row[2] ? row[2].trim() : ''; // Download URL
+                const colA = row.colA || '';
+                const colB = row.colB || '';
+                const fileName = row.fileName || '';
+                const viewUrl = row.viewUrl || '';
 
                 if (!colB) return null;
 
@@ -431,7 +547,9 @@
                     id: index,
                     categories: categories,
                     name: colB,
-                    url: colC || '#'
+                    fileName: fileName,
+                    viewUrl: viewUrl || '#',
+                    downloadUrl: viewUrl ? toDownloadUrl(viewUrl) : '#'
                 };
             }).filter(item => item !== null);
 
@@ -478,7 +596,7 @@
                     : 'bg-slate-100 text-slate-500';
                 
                 btn.innerHTML = `
-                    <span>${category}</span>
+                    <span>${escapeHtml(category)}</span>
                     <span class="px-1.5 py-0.5 rounded-md text-[10px] ${badgeColor}">${count}</span>
                 `;
                 
@@ -509,20 +627,26 @@
             renderContent();
         }
 
-        function getFileIcon(url) {
-            const lowerUrl = url.toLowerCase();
-            if (lowerUrl.includes('word') || lowerUrl.includes('document') || lowerUrl.includes('.doc') || lowerUrl.includes('.docx')) {
-                return { class: "fa-solid fa-file-word text-blue-600", bg: "bg-blue-50", border: "border-blue-100" };
-            } else if (lowerUrl.includes('excel') || lowerUrl.includes('spreadsheet') || lowerUrl.includes('.xls') || lowerUrl.includes('.xlsx')) {
-                return { class: "fa-solid fa-file-excel text-emerald-600", bg: "bg-emerald-50", border: "border-emerald-100" };
-            } else if (lowerUrl.includes('drive') || lowerUrl.includes('google')) {
-                return { class: "fa-brands fa-google-drive text-amber-500", bg: "bg-amber-50", border: "border-amber-100" };
-            } else if (lowerUrl.includes('pdf')) {
-                return { class: "fa-solid fa-file-pdf text-rose-500", bg: "bg-rose-50", border: "border-rose-100" };
-            } else if (url === '#' || url === '') {
-                return { class: "fa-solid fa-file-circle-xmark text-slate-400", bg: "bg-slate-50", border: "border-slate-200" };
+        function getFileIcon(form) {
+            const url = (form.viewUrl || '').toLowerCase();
+            const label = `${form.fileName || ''} ${form.name || ''}`.toLowerCase();
+
+            if (!url || url === '#') {
+                return { class: "fa-solid fa-file-circle-xmark text-slate-400", bg: "bg-slate-50", border: "border-slate-200", accent: "border-l-4 border-l-slate-300" };
             }
-            return { class: "fa-solid fa-file-lines text-sky-600", bg: "bg-sky-50", border: "border-sky-100" };
+            if (label.includes('.pdf') || /\bpdf\b/.test(label) || url.includes('.pdf')) {
+                return { class: "fa-solid fa-file-pdf text-rose-500", bg: "bg-rose-50", border: "border-rose-100", accent: "border-l-4 border-l-rose-500" };
+            }
+            if (label.includes('.doc') || label.includes('.docx') || /\bword\b/.test(label) || url.includes('docs.google.com/document') || url.includes('.doc')) {
+                return { class: "fa-solid fa-file-word text-blue-600", bg: "bg-blue-50", border: "border-blue-100", accent: "border-l-4 border-l-blue-500" };
+            }
+            if (label.includes('.xls') || label.includes('.xlsx') || /\bexcel\b/.test(label) || url.includes('docs.google.com/spreadsheets') || url.includes('.xls')) {
+                return { class: "fa-solid fa-file-excel text-emerald-600", bg: "bg-emerald-50", border: "border-emerald-100", accent: "border-l-4 border-l-emerald-500" };
+            }
+            if (url.includes('drive.google.com') || url.includes('google.com')) {
+                return { class: "fa-brands fa-google-drive text-amber-500", bg: "bg-amber-50", border: "border-amber-100", accent: "border-l-4 border-l-amber-500" };
+            }
+            return { class: "fa-solid fa-file-lines text-sky-600", bg: "bg-sky-50", border: "border-sky-100", accent: "border-l-4 border-l-sky-500" };
         }
 
         function handleSearch(value) {
@@ -544,7 +668,10 @@
 
             // Filter by Search Query
             if (searchQuery !== '') {
-                filteredForms = filteredForms.filter(form => form.name.toLowerCase().includes(searchQuery));
+                filteredForms = filteredForms.filter(form =>
+                    form.name.toLowerCase().includes(searchQuery) ||
+                    (form.fileName && form.fileName.toLowerCase().includes(searchQuery))
+                );
             }
 
             if (filteredForms.length === 0) {
@@ -563,14 +690,19 @@
                 container.className = "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6";
                 
                 filteredForms.forEach(form => {
-                    const iconStyle = getFileIcon(form.url);
+                    const iconStyle = getFileIcon(form);
                     const badgesHTML = form.categories.map(cat => 
-                        `<span class="px-2.5 py-0.5 bg-sky-50/70 text-sky-700 text-[10px] rounded-md font-bold border border-sky-100/50">${cat}</span>`
+                        `<span class="px-2.5 py-0.5 bg-sky-50/70 text-sky-700 text-[10px] rounded-md font-bold border border-sky-100/50">${escapeHtml(cat)}</span>`
                     ).join('');
 
-                    const isNoLink = form.url === '#' || form.url === '';
+                    const isNoLink = form.downloadUrl === '#' || form.downloadUrl === '';
+                    const hasPreview = !isNoLink && form.viewUrl !== form.downloadUrl;
+                    const safeName = escapeHtml(form.name);
+                    const safeDownloadUrl = escapeHtml(form.downloadUrl);
+                    const safeViewUrl = escapeHtml(form.viewUrl);
+
                     const btnClass = isNoLink 
-                        ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200' 
+                        ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200 pointer-events-none' 
                         : 'bg-white border border-sky-500 text-sky-600 hover:bg-sky-600 hover:text-white hover:border-sky-600 shadow-sm hover:shadow-md hover:shadow-sky-100';
                     
                     container.innerHTML += `
@@ -582,15 +714,24 @@
                                 <div class="w-12 h-12 ${iconStyle.bg} border border-slate-100 rounded-2xl flex items-center justify-center text-xl mb-4 group-hover:scale-105 transition-transform duration-300">
                                     <i class="${iconStyle.class}"></i>
                                 </div>
-                                <h3 class="text-base font-bold text-slate-800 mb-3 leading-snug line-clamp-3 group-hover:text-sky-900 transition-colors">${form.name}</h3>
+                                <h3 class="text-base font-bold text-slate-800 mb-3 leading-snug line-clamp-3 group-hover:text-sky-900 transition-colors">${safeName}</h3>
                                 <div class="flex flex-wrap gap-1.5 mb-6 mt-auto">
                                     ${badgesHTML}
                                 </div>
                             </div>
-                            <a href="${isNoLink ? 'javascript:void(0)' : form.url}" ${isNoLink ? '' : 'target="_blank" rel="noopener noreferrer"'} 
-                               class="relative z-10 w-full flex items-center justify-center px-4 py-2.5 text-sm font-semibold rounded-xl transition-all duration-300 ${btnClass}">
-                                ${isNoLink ? 'ไม่มีไฟล์แนบ' : '<i class="fa-solid fa-download mr-2 download-icon"></i> ดาวน์โหลดเอกสาร'}
-                            </a>
+                            <div class="relative z-10 flex items-center gap-2">
+                                <a href="${isNoLink ? '#' : safeDownloadUrl}" ${isNoLink ? 'aria-disabled="true" tabindex="-1"' : 'target="_blank" rel="noopener noreferrer"'} 
+                                   class="flex-1 flex items-center justify-center px-4 py-2.5 text-sm font-semibold rounded-xl transition-all duration-300 ${btnClass}">
+                                    ${isNoLink ? 'ไม่มีไฟล์แนบ' : '<i class="fa-solid fa-download mr-2 download-icon"></i> ดาวน์โหลดเอกสาร'}
+                                </a>
+                                ${hasPreview ? `
+                                    <a href="${safeViewUrl}" target="_blank" rel="noopener noreferrer"
+                                       title="เปิดดูตัวอย่างเอกสาร" aria-label="เปิดดูตัวอย่าง ${safeName}"
+                                       class="px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:bg-sky-50 hover:text-sky-600 hover:border-sky-200 transition-all duration-300 flex items-center justify-center shrink-0">
+                                        <i class="fa-regular fa-eye"></i>
+                                    </a>
+                                ` : ''}
+                            </div>
                         </div>
                     `;
                 });
@@ -599,35 +740,29 @@
                 container.className = "flex flex-col gap-3";
                 
                 filteredForms.forEach(form => {
-                    const iconStyle = getFileIcon(form.url);
+                    const iconStyle = getFileIcon(form);
                     const badgesHTML = form.categories.map(cat => 
-                        `<span class="px-2 py-0.5 bg-slate-100 text-slate-600 text-xs rounded border border-slate-200/50 font-semibold whitespace-nowrap">${cat}</span>`
+                        `<span class="px-2 py-0.5 bg-slate-100 text-slate-600 text-xs rounded border border-slate-200/50 font-semibold whitespace-nowrap">${escapeHtml(cat)}</span>`
                     ).join('');
 
-                    const isNoLink = form.url === '#' || form.url === '';
+                    const isNoLink = form.downloadUrl === '#' || form.downloadUrl === '';
+                    const hasPreview = !isNoLink && form.viewUrl !== form.downloadUrl;
+                    const safeName = escapeHtml(form.name);
+                    const safeDownloadUrl = escapeHtml(form.downloadUrl);
+                    const safeViewUrl = escapeHtml(form.viewUrl);
+
                     const btnClass = isNoLink 
-                        ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200' 
+                        ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200 pointer-events-none' 
                         : 'bg-sky-600 text-white hover:bg-sky-700 shadow-sm shadow-sky-100 hover:shadow-md';
 
-                    let accentBorder = "border-l-4 border-l-sky-500";
-                    if (form.url.toLowerCase().includes('word') || form.url.toLowerCase().includes('.doc') || form.url.toLowerCase().includes('.docx')) {
-                        accentBorder = "border-l-4 border-l-blue-500";
-                    } else if (form.url.toLowerCase().includes('excel') || form.url.toLowerCase().includes('.xls') || form.url.toLowerCase().includes('.xlsx')) {
-                        accentBorder = "border-l-4 border-l-emerald-500";
-                    } else if (form.url.toLowerCase().includes('drive') || form.url.toLowerCase().includes('google')) {
-                        accentBorder = "border-l-4 border-l-amber-500";
-                    } else if (form.url.toLowerCase().includes('pdf')) {
-                        accentBorder = "border-l-4 border-l-rose-500";
-                    }
-
                     container.innerHTML += `
-                        <div class="bg-white rounded-xl p-4 border border-slate-200/60 list-hover flex flex-col md:flex-row md:items-center gap-4 group ${accentBorder} shadow-sm">
+                        <div class="bg-white rounded-xl p-4 border border-slate-200/60 list-hover flex flex-col md:flex-row md:items-center gap-4 group ${iconStyle.accent} shadow-sm">
                             <div class="flex items-center gap-4 flex-grow">
                                 <div class="w-10 h-10 flex-shrink-0 ${iconStyle.bg} rounded-lg flex items-center justify-center text-lg border border-slate-100">
                                     <i class="${iconStyle.class}"></i>
                                 </div>
                                 <div>
-                                    <h3 class="text-base font-bold text-slate-800 leading-snug group-hover:text-sky-600 transition-colors">${form.name}</h3>
+                                    <h3 class="text-base font-bold text-slate-800 leading-snug group-hover:text-sky-600 transition-colors">${safeName}</h3>
                                     <div class="flex flex-wrap gap-1.5 mt-2 md:hidden">
                                         ${badgesHTML}
                                     </div>
@@ -638,9 +773,16 @@
                                 ${badgesHTML}
                             </div>
                             
-                            <div class="mt-3 md:mt-0 md:ml-4 flex-shrink-0 w-full md:w-auto border-t md:border-t-0 pt-3 md:pt-0 border-slate-100">
-                                <a href="${isNoLink ? 'javascript:void(0)' : form.url}" ${isNoLink ? '' : 'target="_blank" rel="noopener noreferrer"'} 
-                                   class="w-full md:w-auto inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold rounded-xl transition-all ${btnClass}">
+                            <div class="mt-3 md:mt-0 md:ml-4 flex-shrink-0 w-full md:w-auto border-t md:border-t-0 pt-3 md:pt-0 border-slate-100 flex items-center gap-2">
+                                ${hasPreview ? `
+                                    <a href="${safeViewUrl}" target="_blank" rel="noopener noreferrer"
+                                       title="เปิดดูตัวอย่างเอกสาร" aria-label="เปิดดูตัวอย่าง ${safeName}"
+                                       class="inline-flex items-center justify-center px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:bg-sky-50 hover:text-sky-600 hover:border-sky-200 transition-all shrink-0">
+                                        <i class="fa-regular fa-eye"></i>
+                                    </a>
+                                ` : ''}
+                                <a href="${isNoLink ? '#' : safeDownloadUrl}" ${isNoLink ? 'aria-disabled="true" tabindex="-1"' : 'target="_blank" rel="noopener noreferrer"'} 
+                                   class="flex-1 md:flex-none inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold rounded-xl transition-all ${btnClass}">
                                     ${isNoLink ? 'ไม่มีไฟล์แนบ' : '<i class="fa-solid fa-download mr-2 download-icon"></i> ดาวน์โหลด'}
                                 </a>
                             </div>
